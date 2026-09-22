@@ -15,6 +15,8 @@
 
 https://github.com/oxidecomputer/dropshot/compare/v0.18.0\...HEAD[Full list of commits]
 
+* A new off-by-default `tracing` feature creates a `tracing` span for each request, with fields following the OpenTelemetry semantic conventions for HTTP server spans.  Dropshot takes no dependency on OpenTelemetry and installs no subscriber.  See the crate documentation ("Tracing") for the span's fields.
+
 == 0.18.0 (released 2026-10-30)
 
 https://github.com/oxidecomputer/dropshot/compare/v0.17.1\...v0.18.0[Full list of commits]

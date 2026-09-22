@@ -854,6 +854,104 @@
 //! {"ok":{"id":"a53696af-543d-452f-81b6-5a045dd9921d","local_addr":"127.0.0.1:61028","remote_addr":"127.0.0.1:57376","method":"PUT","path":"/counter","query":null}}
 //! {"ok":{"id":"a53696af-543d-452f-81b6-5a045dd9921d","local_addr":"127.0.0.1:61028","remote_addr":"127.0.0.1:57376","status_code":204,"message":""}}
 //! ```
+//!
+//! ## Tracing
+//!
+//! With the optional `"tracing"` feature, Dropshot creates one INFO-level
+//! [`tracing`](https://docs.rs/tracing) span named `dropshot_request`, with
+//! target `dropshot::instrument`, for each request.  Consumers can identify
+//! request spans by that name and target.  Handler code runs inside that span (in either
+//! [`HandlerTaskMode`]), so spans and events the handler creates are its
+//! children.  The exception is a websocket endpoint's connection handler:
+//! it runs on a task of its own after the upgrade, once the request span has
+//! closed with status 101, and outside it.  Dropshot installs no subscriber
+//! and takes no dependency on
+//! OpenTelemetry: with no subscriber the spans cost almost nothing, and what
+//! consumes them (for example, an OpenTelemetry exporter built on
+//! `tracing-opentelemetry`) is up to the application.
+//!
+//! The span's fields follow the [OpenTelemetry semantic conventions for HTTP
+//! server spans](https://opentelemetry.io/docs/specs/semconv/http/http-spans/)
+//! where they apply, plus Dropshot-specific fields under `dropshot.`.
+//! Numeric fields are recorded as `i64`.
+//!
+//! Recorded when the request arrives:
+//!
+//! * `http.request.method`.  A method is known if the conventions define it
+//!   (those of RFC 9110, `PATCH`, and `QUERY`) or some endpoint handles it.
+//!   As Dropshot routes methods case-insensitively, a method whose uppercase
+//!   form is known is reported in that form; any other method is reported
+//!   as `_OTHER`.  Either way, `http.request.method_original` has the method
+//!   as sent if it differs.
+//! * `url.path`, and `url.query` if the request has one.  **The query string
+//!   is recorded as sent**, so it may contain secrets; applications should
+//!   scrub it before export if that is a concern.  (The request log and the
+//!   USDT probes record it too.)
+//! * `url.scheme`: `https` if the server uses TLS, else `http`.  (The scheme
+//!   of an absolute-form request URI is not consulted.)
+//! * `network.protocol.version`: e.g. `1.1`, `2`.
+//! * `server.address`, `server.port`: the server's name and port as the
+//!   client addressed it (from the request URI's authority, else the `Host`
+//!   header), with the scheme's default port if none is given.  Both are
+//!   omitted if neither is present or the `Host` header is malformed, and
+//!   `server.port` alone if the port given is invalid.  Forwarding headers such as `X-Forwarded-Host` are
+//!   not consulted.
+//! * `client.address`, `network.peer.address`, `network.peer.port`: the
+//!   address of the connection's peer.  Forwarding headers such as
+//!   `X-Forwarded-For` are not consulted.
+//! * `user_agent.original`, `http.request.header.traceparent`,
+//!   `http.request.header.tracestate`: those request headers, if present.
+//!   Unlike the conventions' string arrays, header values are recorded as
+//!   strings: the first value of a repeated header, except that repeated
+//!   `tracestate` headers are combined into one comma-separated value, as
+//!   W3C Trace Context requires.  The W3C trace context headers carry what a subscriber needs to
+//!   parent the span into a distributed trace, but Dropshot does not
+//!   interpret them, and neither does `tracing-opentelemetry` on its own:
+//!   parenting the span takes a subscriber layer that extracts the remote
+//!   context from these fields.
+//! * `dropshot.request_id`: the request's id, as used in Dropshot's logs and
+//!   the `x-request-id` response header.
+//! * `otel.kind`: always `server`; `otel.name`: the span name, initially the
+//!   method (or `HTTP` for `_OTHER`).  These are `tracing-opentelemetry`'s
+//!   special fields for span kind and name.
+//!
+//! Recorded once the request is routed to an endpoint:
+//!
+//! * `http.route`: the endpoint's path template, as registered but less any
+//!   trailing slash (as in the OpenAPI document), e.g. `/projects/{project}`.
+//!   A wildcard segment appears as `{name:.*}`.
+//! * `dropshot.operation_id`: the endpoint's operation id.
+//! * `otel.name` is updated to `{method} {http.route}`.  Note that
+//!   `tracing-opentelemetry` applies `otel.name` only when a span starts, so
+//!   with it alone, exported request spans keep the method as their name;
+//!   seeing the updated name takes a layer that applies late updates.
+//!
+//! Recorded when the request completes:
+//!
+//! * `http.response.status_code`, when a response is produced.
+//! * For 5xx responses, however the handler produced them: `error.type` (the
+//!   status code, e.g. `500`) and `otel.status_code = ERROR`.  A 4xx response
+//!   is not an error for a server span.
+//! * For responses the handler reports as errors (rather than returning `Ok`
+//!   with an error status): `dropshot.error.message`, the internal
+//!   (operator-facing) message, and `dropshot.error.message_external`, the
+//!   client-facing message when known.  (Dropshot's own `HttpError`s have
+//!   one; user-defined error types serialize their client-facing content
+//!   directly into the response body.)  For such a 5xx response, the internal
+//!   message is also the span status description, `otel.status_description`.
+//! * If the client disconnects before a response is produced: no status code
+//!   (none was sent), `error.type = client_disconnect`,
+//!   `otel.status_code = ERROR`, and a status description.  A handler panic
+//!   that propagates out of request handling is not distinguished from a
+//!   disconnect here: it is reported the same way.  (The request log and
+//!   the USDT probes report a disconnect with the synthetic status code
+//!   499.)
+//!
+//! The span covers request handling up to the point where the response is
+//! handed back to hyper; streaming the response body is not included.  With
+//! [`HandlerTaskMode::Detached`], a handler that keeps running after its
+//! client disconnects keeps the span open until it finishes, but its
+//! eventual outcome is not recorded: the span reports the disconnect.
 
 // The `usdt` crate may require nightly, enabled if our consumer is enabling
 // DTrace probes.

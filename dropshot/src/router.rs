@@ -72,6 +72,10 @@ pub struct HttpRouter<Context: ServerContext> {
     /// indicates whether this router contains any endpoints that are
     /// constrained by version
     has_versioned_routes: bool,
+    /// every HTTP method (uppercased) that some endpoint handles, for the
+    /// request's tracing span
+    #[cfg(feature = "tracing")]
+    methods: BTreeSet<String>,
 }
 
 /// Each node in the tree represents a group of HTTP resources having the same
@@ -212,9 +216,22 @@ impl MapValue for VariableValue {
 ///
 /// A successful route lookup includes the handler and endpoint-related metadata.
 #[derive(Debug)]
-pub struct RouterLookupResult<Context: ServerContext> {
+pub struct RouterLookupResult<'a, Context: ServerContext> {
     pub handler: Arc<dyn RouteHandler<Context>>,
     pub endpoint: RequestEndpointMetadata,
+    /// The matched endpoint's path template as registered (e.g.
+    /// `/projects/{project}`), less any trailing slash.  Borrowed from the
+    /// router, so providing it costs nothing.
+    pub(crate) route: &'a str,
+}
+
+/// Returns an endpoint's path template less any trailing slash, which the
+/// router ignores when matching and the OpenAPI document omits.
+fn route_template(path: &str) -> &str {
+    match path.trim_end_matches('/') {
+        "" => "/",
+        trimmed => trimmed,
+    }
 }
 
 impl<Context: ServerContext> HttpRouterNode<Context> {
@@ -229,6 +246,8 @@ impl<Context: ServerContext> HttpRouter<Context> {
         HttpRouter {
             root: Box::new(HttpRouterNode::new()),
             has_versioned_routes: false,
+            #[cfg(feature = "tracing")]
+            methods: BTreeSet::new(),
         }
     }
 
@@ -412,6 +431,14 @@ impl<Context: ServerContext> HttpRouter<Context> {
         }
 
         existing_handlers.push(endpoint);
+        #[cfg(feature = "tracing")]
+        self.methods.insert(methodname);
+    }
+
+    /// Returns whether some endpoint handles the given (uppercased) method.
+    #[cfg(feature = "tracing")]
+    pub(crate) fn handles_method(&self, method: &str) -> bool {
+        self.methods.contains(method)
     }
 
     /// Returns whether this router contains any routes that are constrained by
@@ -425,7 +452,7 @@ impl<Context: ServerContext> HttpRouter<Context> {
         &self,
         method: &Method,
         path: InputPath<'_>,
-    ) -> Result<RouterLookupResult<Context>, HttpError> {
+    ) -> Result<RouterLookupResult<'_, Context>, HttpError> {
         self.lookup_route(method, path, None)
     }
 
@@ -440,7 +467,7 @@ impl<Context: ServerContext> HttpRouter<Context> {
         method: &Method,
         path: InputPath<'_>,
         version: Option<&Version>,
-    ) -> Result<RouterLookupResult<Context>, HttpError> {
+    ) -> Result<RouterLookupResult<'_, Context>, HttpError> {
         let all_segments = input_path_to_segments(&path).map_err(|_| {
             HttpError::for_bad_request(
                 None,
@@ -516,6 +543,7 @@ impl<Context: ServerContext> HttpRouter<Context> {
                     body_content_type: handler.body_content_type.clone(),
                     request_body_max_bytes: handler.request_body_max_bytes,
                 },
+                route: route_template(&handler.path),
             });
         }
 
@@ -1463,6 +1491,63 @@ mod test {
                     "/notnotavariable".into()
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_route_template() {
+        // A lookup reports the matched endpoint's path template as
+        // registered, less any trailing slash: the router ignores one, and
+        // the OpenAPI document omits it.  The request path's spelling doesn't
+        // matter.
+        let mut router = HttpRouter::new();
+        router.insert(new_endpoint(new_handler(), Method::GET, "/"));
+        router.insert(new_endpoint(
+            new_handler(),
+            Method::GET,
+            "/projects/{project}",
+        ));
+        router.insert(new_endpoint(new_handler(), Method::GET, "/slashed/"));
+        router.insert(new_endpoint(
+            new_handler(),
+            Method::GET,
+            "/static/{rest:.*}",
+        ));
+        // Two versions of one resource, registered with and without a
+        // trailing slash.
+        router.insert(new_endpoint_versions(
+            new_handler_named("v1"),
+            Method::GET,
+            "/v/{id}",
+            ApiEndpointVersions::until(Version::new(2, 0, 0)),
+        ));
+        router.insert(new_endpoint_versions(
+            new_handler_named("v2"),
+            Method::GET,
+            "/v/{id}/",
+            ApiEndpointVersions::From(Version::new(2, 0, 0)),
+        ));
+
+        let route = |path: &str, version: Option<Version>| {
+            let result = router
+                .lookup_route(&Method::GET, path.into(), version.as_ref())
+                .unwrap();
+            (result.handler.label().to_string(), result.route.to_string())
+        };
+        assert_eq!(route("/", None).1, "/");
+        assert_eq!(route("/projects/p1", None).1, "/projects/{project}");
+        for path in ["/slashed", "/slashed/", "//slashed//"] {
+            assert_eq!(route(path, None).1, "/slashed", "{}", path);
+        }
+        assert_eq!(route("/static/a/b/c", None).1, "/static/{rest:.*}");
+        assert_eq!(route("/static", None).1, "/static/{rest:.*}");
+        assert_eq!(
+            route("/v/1", Some(Version::new(1, 0, 0))),
+            ("v1".to_string(), "/v/{id}".to_string())
+        );
+        assert_eq!(
+            route("/v/1", Some(Version::new(3, 0, 0))),
+            ("v2".to_string(), "/v/{id}".to_string())
         );
     }
 
